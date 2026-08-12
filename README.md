@@ -114,7 +114,18 @@ openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in ~/.ssh/config          -
 openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -in ~/.ssh/authorized_keys -out ~/.ssh/authorized_keys.enc
 ```
 
+反过来，**别的机器上 pull 时不用手动解**：`dot pull` / `dot up` 会在跑之前记下
+两个 `.enc` 的 blob sha，跑完再比一次，变了才解密，密码只问一次，两个文件共用。
+没变动就完全不打扰。想手动解（比如刚才密码敲错了）：
+
+```sh
+dotunseal                    # 两个都解
+dotunseal config             # 只解一个
+```
+
 密码不是"检查"，就是解密钥匙本身 —— 输错的结果是解不出东西，没有分支可以绕过。
+解密走的是"先解进内存、成功才落盘"：`openssl -out` 是先截断再写，密码敲错会把
+好好的 `~/.ssh/config` 清成空文件。旧的明文另存一份 `.bak`，覆盖错了能捞回来。
 明文 `~/.ssh/config`、`~/.ssh/authorized_keys` 已写进 `.git/info/exclude`，
 `dot add -A` 不会顺手把它们带上去。
 

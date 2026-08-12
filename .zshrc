@@ -157,10 +157,8 @@ dot push
 
 Pull:
 dot up      # = fetch + merge --ff-only，公用账户上也能用（dot pull 会被同事的改动卡住）
-# 如果有 SSH 的改动
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in ~/.ssh/config.enc -out ~/.ssh/config
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in ~/.ssh/authorized_keys.enc -out ~/.ssh/authorized_keys
-chmod 600 ~/.ssh/config ~/.ssh/authorized_keys
+            # .ssh 的密文有变动会自动解密，只问一次密码；没变动就不打扰
+dotunseal   # 想手动解（比如刚才密码敲错了）
 # 重新进 Shell
 
 如果有不想纳管的文件，请用 *.local 来 append 到已纳管文件。
@@ -168,14 +166,68 @@ chmod 600 ~/.ssh/config ~/.ssh/authorized_keys
 DOTHELP
     return 0
   fi
+  # 同步类命令：跑之前记下 .enc 的 blob sha，跑完再比一次，变了才去解密。
+  # 比 sha 不比 mtime/内容 —— 密文每次加密 salt 都不同，只有 sha 说得准
+  local sync='' bc ba
+  local -a changed
+  case "${1:-}" in up|pull|checkout|reset) sync=1 ;; esac
+  if [ -n "$sync" ]; then
+    bc=$(_dotsha .ssh/config.enc); ba=$(_dotsha .ssh/authorized_keys.enc)
+  fi
+
   # dot up = fetch + ff-only。公用账户上同事的文件永远是"已修改"状态，
   # pull --rebase 会因此直接罢工；ff-only 只碰本次真正变动的文件。
   if [[ "${1:-}" == up ]]; then
     git --git-dir="$HOME/.dotfiles" fetch -q origin || return
-    git --git-dir="$HOME/.dotfiles" --work-tree="$HOME" merge --ff-only origin/main
-    return
+    git --git-dir="$HOME/.dotfiles" --work-tree="$HOME" merge --ff-only origin/main || return
+  else
+    git --git-dir="$HOME/.dotfiles" --work-tree="$HOME" "$@" || return
   fi
-  git --git-dir="$HOME/.dotfiles" --work-tree="$HOME" "$@"
+
+  if [ -n "$sync" ]; then
+    [ "$bc" != "$(_dotsha .ssh/config.enc)" ] && changed+=config
+    [ "$ba" != "$(_dotsha .ssh/authorized_keys.enc)" ] && changed+=authorized_keys
+    (( $#changed )) && dotunseal $changed
+  fi
+  return 0
+}
+
+# 取仓库里某个路径当前的 blob sha；路径不存在就输出空
+_dotsha() { git --git-dir="$HOME/.dotfiles" rev-parse "HEAD:$1" 2>/dev/null; }
+
+# ---- dotunseal：dotseal 的反向，把仓库里的 .enc 解回明文。
+#      dot up/pull/checkout/reset 检测到密文变了会自动调它，也可以手敲。
+#      密码只问一次，两个文件共用（经环境变量交给 openssl，不进命令行，
+#      所以 ps 里看不到）。解密结果先收进变量、成功才落盘 ——
+#      openssl -out 是先截断再写，密码敲错就把好好的 ~/.ssh/config 清成空文件
+dotunseal() {
+  # 一律走数组：zsh 默认不对未加引号的变量做分词，用空格拼字符串再 for
+  # 会把整串当成一个词，$HOME/.ssh/ config.enc 直接找不到文件
+  local n pw plain
+  local -a names=("$@") list failed
+  (( $#names )) || names=(config authorized_keys)
+  for n in $names; do
+    [ -f "$HOME/.ssh/$n.enc" ] && list+=$n
+  done
+  (( $#list )) || { echo "没有可解密的 .enc"; return 1; }
+
+  read -rs "pw?解密 ~/.ssh/{${(j:,:)list}} 的密码: "; echo
+  export DOT_PASS="$pw"; pw=''
+  for n in $list; do
+    if plain=$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+                 -pass env:DOT_PASS -in "$HOME/.ssh/$n.enc" 2>/dev/null); then
+      [ -f "$HOME/.ssh/$n" ] && cp "$HOME/.ssh/$n" "$HOME/.ssh/$n.bak"
+      printf '%s\n' "$plain" > "$HOME/.ssh/$n"
+      chmod 600 "$HOME/.ssh/$n"
+      echo "$n 已解出（旧的存为 $n.bak）"
+    else
+      echo "$n 解密失败（密码不对？），原文件没动"
+      failed+=$n
+    fi
+  done
+  unset DOT_PASS plain
+  (( $#failed )) && echo "重试：dotunseal ${failed}"
+  return 0
 }
 
 # ---- dotseal：把明文 ~/.ssh/{config,authorized_keys} 重新加密回仓库
