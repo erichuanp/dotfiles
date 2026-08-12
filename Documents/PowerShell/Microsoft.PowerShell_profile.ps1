@@ -238,6 +238,7 @@ function dotunseal {
 
     $env:DOT_PASS = ConvertFrom-SecureString `
         (Read-Host "解密 ~/.ssh/{$($todo -join ',')} 的密码" -AsSecureString) -AsPlainText
+    $failed = @()
     try {
         foreach ($n in $todo) {
             $dst = "$HOME\.ssh\$n"; $tmp = "$dst.tmp"
@@ -245,6 +246,7 @@ function dotunseal {
             if ($LASTEXITCODE -ne 0) {
                 Remove-Item $tmp -ErrorAction Ignore
                 Write-Host "$n 解密失败（密码不对？），原文件没动" -ForegroundColor Red
+                $failed += $n
                 continue
             }
             if (Test-Path $dst) { Copy-Item $dst "$dst.bak" -Force }
@@ -252,6 +254,7 @@ function dotunseal {
             Write-Host "$n 已解出（旧的存为 $n.bak）" -ForegroundColor Green
         }
     } finally { $env:DOT_PASS = $null }
+    if ($failed) { Write-Host "重试：dotunseal $($failed -join ',')" -ForegroundColor Yellow }
 }
 
 # ---- 提醒仓库有没有新版本
