@@ -176,10 +176,8 @@ dot remote set-url origin git@github.com:erichuanp/dotfiles.git  # 只需跑一�
 dot push
 
 Pull:
-dot pull
-# 如果有 SSH 的改动
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in ~/.ssh/config.enc -out ~/.ssh/config
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in ~/.ssh/authorized_keys.enc -out ~/.ssh/authorized_keys
+dot pull    # .ssh 的密文有变动会自动解密，只问一次密码；没变动就不打扰
+dotunseal   # 想手动解（比如刚才密码敲错了）
 # 重新进 Shell
 
 如果有不想纳管的文件，请用 *.local 来 append 到已纳管文件。
@@ -190,8 +188,25 @@ openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in ~/.ssh/authorized_keys.enc 
     # Select-Object -First 1 不能省：Git for Windows 同时在 cmd\ 和 mingw64\bin\ 放了
     # git.exe，PATH 两条都有时 Get-Command 返回数组，& $exe 会拼成 'git.exe git.exe'
     $exe = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
+
+    # 同步类命令：跑之前记下 .enc 的 blob sha，跑完再比一次，变了才去解密。
+    # 比 sha 不比 mtime/内容 —— 密文每次加密 salt 都不同，只有 sha 说得准
+    $sync  = $args.Count -ge 1 -and @('pull','checkout','reset') -contains $args[0]
+    $watch = @('.ssh/config.enc', '.ssh/authorized_keys.enc')
+    $before = @{}
+    if ($sync) {
+        foreach ($p in $watch) { $before[$p] = & $exe --git-dir="$HOME\.dotfiles" rev-parse "HEAD:$p" 2>$null }
+    }
+
     & $exe --git-dir="$HOME\.dotfiles" --work-tree="$HOME" @args
-    if ($LASTEXITCODE -eq 0 -and $args.Count -ge 1 -and @('pull','checkout','reset') -contains $args[0]) {
+    if ($LASTEXITCODE -eq 0 -and $sync) {
+        $changed = @()
+        foreach ($p in $watch) {
+            if ((& $exe --git-dir="$HOME\.dotfiles" rev-parse "HEAD:$p" 2>$null) -ne $before[$p]) {
+                $changed += [IO.Path]::GetFileNameWithoutExtension($p)
+            }
+        }
+        if ($changed) { dotunseal $changed }
         Write-Host "配置已更新：运行 . `$PROFILE 生效（或重开终端）" -ForegroundColor Yellow
     }
 }
@@ -209,6 +224,34 @@ function dotseal {
     }
     if ($any) { Write-Host '已加密并 staged，接着 dot commit && dot push' }
     else { Write-Host '没有可加密的文件' }
+}
+
+# dotunseal：dotseal 的反向操作，把仓库里的 .enc 解回明文。
+# dot pull/checkout/reset 检测到 .enc 变了会自动调它，也可以手敲。
+# 密码只问一次，两个文件共用（经环境变量交给 openssl，不进命令行）。
+# 先解到 .tmp、成功才覆盖：openssl -out 是先截断再写，密码敲错就会把
+# 好好的 ~/.ssh/config 清成空文件 —— 手册里那两条命令就有这个坑
+function dotunseal {
+    param([string[]]$Names = @('config','authorized_keys'))
+    $todo = @($Names | Where-Object { Test-Path "$HOME\.ssh\$_.enc" })
+    if (-not $todo) { Write-Host '没有可解密的 .enc'; return }
+
+    $env:DOT_PASS = ConvertFrom-SecureString `
+        (Read-Host "解密 ~/.ssh/{$($todo -join ',')} 的密码" -AsSecureString) -AsPlainText
+    try {
+        foreach ($n in $todo) {
+            $dst = "$HOME\.ssh\$n"; $tmp = "$dst.tmp"
+            & openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:DOT_PASS -in "$dst.enc" -out $tmp
+            if ($LASTEXITCODE -ne 0) {
+                Remove-Item $tmp -ErrorAction Ignore
+                Write-Host "$n 解密失败（密码不对？），原文件没动" -ForegroundColor Red
+                continue
+            }
+            if (Test-Path $dst) { Copy-Item $dst "$dst.bak" -Force }
+            Move-Item $tmp $dst -Force
+            Write-Host "$n 已解出（旧的存为 $n.bak）" -ForegroundColor Green
+        }
+    } finally { $env:DOT_PASS = $null }
 }
 
 # ---- 提醒仓库有没有新版本
